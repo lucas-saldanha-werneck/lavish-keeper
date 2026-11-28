@@ -1,0 +1,13 @@
+{
+  "name": "lavish-keeper",
+  "version": "0.1.0",
+  "description": "Keeps the Lavish review listener (lavish-axi poll) alive: stops it when the Claude Code session closes and tells the agent to restart it when the session opens again.",
+  "author": {
+    "name": "Lucas Saldanha Werneck",
+    "url": "https://github.com/lucas-saldanha-werneck"
+  },
+  "homepage": "https://github.com/lucas-saldanha-werneck/lavish-keeper",
+  "repository": "https://github.com/lucas-saldanha-werneck/lavish-keeper",
+  "license": "MIT",
+  "keywords": ["lavish", "lavish-axi", "poll", "session", "hooks"]
+}

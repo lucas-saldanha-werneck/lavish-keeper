@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""lavish-keeper: keep the Lavish review listener (`lavish-axi poll`) alive across Claude Code sessions.
+
+Hooks (read the hook JSON on stdin):
+  track   PostToolUse (Bash)  remember which Lavish pages this session opened or polled
+  start   SessionStart        tell the agent to restart the poll of every page that is still open
+  end     SessionEnd          stop the polls left behind by the session that is closing
+Commands for people:
+  list    show the remembered pages per session
+  forget  <session-id>|--all  drop remembered pages
+
+Queued notes are never touched here: Lavish keeps them in its own state until a poll delivers them.
+"""
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+SUBCOMMANDS = {"poll", "reply", "end", "stop", "export", "share", "design", "playbook", "help", "--help", "-h", "--version"}
+KEEP_DAYS = 30
+LIVE_DAYS = 7
+CLEAR_WINDOW_SECONDS = 900
+SEPARATORS = {"&&", "||", ";", "|", "&", "(", ")", ";;", "|&"}
+
+
+def state_dir():
+    return os.environ.get("LAVISH_KEEPER_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".local", "state", "lavish-keeper")
+
+
+def lavish_state_file():
+    base = os.environ.get("LAVISH_AXI_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".lavish-axi")
+    return os.path.join(base, "state.json")
+
+
+def safe_id(sid):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", str(sid))[:120]
+
+
+def record_path(sid):
+    return os.path.join(state_dir(), "sessions", safe_id(sid) + ".json")
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def load_record(sid):
+    rec = read_json(record_path(sid))
+    return rec if isinstance(rec, dict) else None
+
+
+def all_records():
+    folder = os.path.join(state_dir(), "sessions")
+    out = []
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return out
+    for name in names:
+        if name.endswith(".json"):
+            rec = read_json(os.path.join(folder, name))
+            if isinstance(rec, dict) and rec.get("session_id"):
+                out.append(rec)
+    return out
+
+
+def save_record(rec):
+    rec["updated_at"] = time.time()
+    write_json(record_path(rec["session_id"]), rec)
+
+
+def prune():
+    cutoff = time.time() - KEEP_DAYS * 86400
+    for rec in all_records():
+        if rec.get("ended_at") and rec["ended_at"] < cutoff:
+            try:
+                os.remove(record_path(rec["session_id"]))
+            except OSError:
+                pass
+
+
+def real(path, cwd):
+    if not os.path.isabs(path):
+        path = os.path.join(cwd or os.getcwd(), path)
+    return os.path.realpath(path)
+
+
+def parse_lavish_commands(command):
+    """Yield (subcommand, file) for each lavish-axi call in a shell command line. subcommand is 'open' for the plain form."""
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        return []
+    segments, cur = [], []
+    for tok in tokens:
+        if tok in SEPARATORS:
+            segments.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    segments.append(cur)
+    found = []
+    for seg in segments:
+        idx = None
+        for i, tok in enumerate(seg):
+            base = os.path.basename(tok)
+            if re.match(r"^lavish-axi(@[^/\s]+)?$", base):
+                idx = i
+                break
+        if idx is None:
+            continue
+        args = seg[idx + 1:]
+        sub, file = "open", None
+        positional = []
+        skip = False
+        for a in args:
+            if skip:
+                skip = False
+                continue
+            if a in ("--owner", "--agent-reply", "--agent-reply-file", "--out", "--password", "--timeout-ms"):
+                skip = True
+                continue
+            if a.startswith("-"):
+                continue
+            positional.append(a)
+        if positional and positional[0] in SUBCOMMANDS:
+            sub = positional[0]
+            positional = positional[1:]
+        if positional:
+            file = positional[0]
+        if sub in ("open", "poll", "reply", "end") and file:
+            found.append((sub, file))
+    return found
+
+
+def lavish_sessions():
+    data = read_json(lavish_state_file())
+    if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
+        return data["sessions"]
+    return {}
+
+
+def lavish_lookup(file):
+    for s in lavish_sessions().values():
+        if isinstance(s, dict) and s.get("file") == file:
+            return s
+    return None
+
+
+def poll_pids(file):
+    """PIDs of `lavish-axi poll <file>` processes (npx wrapper and node child). POSIX only."""
+    if os.name != "posix":
+        return []
+    pattern = r"lavish-axi.* poll .*" + re.escape(file)
+    try:
+        res = subprocess.run(["pgrep", "-f", "--", pattern], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    me = {os.getpid(), os.getppid()}
+    return [int(p) for p in res.stdout.split() if p.isdigit() and int(p) not in me]
+
+
+def claimed_by_other_live(file, sid):
+    cutoff = time.time() - LIVE_DAYS * 86400
+    for rec in all_records():
+        if rec["session_id"] == sid or rec.get("ended_at") or rec.get("updated_at", 0) < cutoff:
+            continue
+        if any(p.get("file") == file for p in rec.get("pages", [])):
+            return True
+    return False
+
+
+def read_hook():
+    try:
+        data = json.load(sys.stdin)
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def new_record(data):
+    return {
+        "session_id": data["session_id"],
+        "transcript": data.get("transcript_path") or "",
+        "cwd": data.get("cwd") or "",
+        "pages": [],
+        "started_at": time.time(),
+        "ended_at": None,
+        "end_reason": None,
+    }
+
+
+def find_record(data):
+    sid = data.get("session_id")
+    if not sid:
+        return None
+    rec = load_record(sid)
+    tp = data.get("transcript_path")
+    if rec is None and tp:
+        for cand in all_records():
+            if cand.get("transcript") == tp:
+                return cand
+    return rec
+
+
+def cmd_track():
+    data = read_hook()
+    if data.get("tool_name") != "Bash" or not data.get("session_id"):
+        return 0
+    command = (data.get("tool_input") or {}).get("command") or ""
+    if "lavish-axi" not in command:
+        return 0
+    calls = parse_lavish_commands(command)
+    if not calls:
+        return 0
+    cwd = data.get("cwd") or ""
+    rec = find_record(data) or new_record(data)
+    rec["cwd"] = cwd or rec.get("cwd", "")
+    rec["ended_at"], rec["end_reason"] = None, None
+    for sub, file in calls:
+        path = real(file, cwd)
+        rec["pages"] = [p for p in rec["pages"] if p.get("file") != path]
+        if sub != "end":
+            rec["pages"].append({"file": path, "added_at": time.time()})
+    save_record(rec)
+    prune()
+    return 0
+
+
+def adopt_after_clear(data):
+    """After /clear the session id changes: take over the pages of the session that just ended with reason 'clear' in this folder."""
+    cwd = data.get("cwd") or ""
+    now = time.time()
+    best = None
+    for rec in all_records():
+        if rec.get("end_reason") != "clear" or not rec.get("ended_at") or rec.get("adopted_by"):
+            continue
+        if rec.get("cwd") != cwd or now - rec["ended_at"] > CLEAR_WINDOW_SECONDS or not rec.get("pages"):
+            continue
+        if best is None or rec["ended_at"] > best["ended_at"]:
+            best = rec
+    if best is None:
+        return None
+    new = new_record(data)
+    new["pages"] = best["pages"]
+    best["adopted_by"] = data["session_id"]
+    best["pages"] = []
+    save_record(best)
+    return new
+
+
+def build_context(sid, items):
+    owner = "claude-" + safe_id(sid)[:8]
+    lines = [
+        "lavish-keeper: this session had Lavish review pages open, and the listener (`lavish-axi poll`) stops whenever a session closes.",
+        "Restart it now, one command per page, each run as a tracked background command (Bash with run_in_background: true) so a note wakes you:",
+    ]
+    for file, pending in items:
+        lines.append("  npx -y lavish-axi poll %s --owner %s --takeover" % (shlex.quote(file), owner))
+        if pending:
+            lines.append("    (%d note(s) already queued for this page: the poll returns them at once; read the whole output and save the notes to a file before changing anything)" % pending)
+    lines.append("Do not tell the user a page is being watched until its background poll is running. Skip a page whose file no longer exists. Pages the user ended are not listed.")
+    return "\n".join(lines)
+
+
+def cmd_start():
+    data = read_hook()
+    sid = data.get("session_id")
+    if not sid:
+        return 0
+    source = data.get("source") or ""
+    rec = find_record(data)
+    if rec is None and source == "clear":
+        rec = adopt_after_clear(data)
+    if rec is None:
+        return 0
+    rec["session_id"] = sid
+    rec["cwd"] = data.get("cwd") or rec.get("cwd", "")
+    if data.get("transcript_path"):
+        rec["transcript"] = data["transcript_path"]
+    keep, items = [], []
+    for page in rec.get("pages", []):
+        file = page.get("file")
+        lav = lavish_lookup(file) if file else None
+        if not file or lav is None or lav.get("status") == "ended" or not os.path.exists(file):
+            continue
+        keep.append(page)
+        alive = poll_pids(file)
+        if alive and (source == "compact" or claimed_by_other_live(file, sid)):
+            continue
+        pending = max(int(lav.get("pending_prompts") or 0), len(lav.get("prompts") or []))
+        items.append((file, pending))
+    rec["pages"] = keep
+    rec["ended_at"], rec["end_reason"] = None, None
+    if keep:
+        save_record(rec)
+    else:
+        try:
+            os.remove(record_path(sid))
+        except OSError:
+            pass
+    if items:
+        json.dump({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": build_context(sid, items)}}, sys.stdout)
+    return 0
+
+
+def cmd_end():
+    data = read_hook()
+    sid = data.get("session_id")
+    rec = find_record(data) if sid else None
+    if rec is None:
+        return 0
+    reason = data.get("reason") or "other"
+    rec["ended_at"], rec["end_reason"] = time.time(), reason
+    save_record(rec)
+    if reason != "clear":
+        for page in rec.get("pages", []):
+            file = page.get("file")
+            if not file or claimed_by_other_live(file, rec["session_id"]):
+                continue
+            for pid in poll_pids(file):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+    return 0
+
+
+def cmd_list():
+    recs = all_records()
+    if not recs:
+        print("no remembered pages")
+        return 0
+    for rec in sorted(recs, key=lambda r: r.get("updated_at", 0)):
+        state = "ended (%s)" % rec.get("end_reason") if rec.get("ended_at") else "open"
+        print("%s  %s  %s" % (rec["session_id"], state, rec.get("cwd", "")))
+        for p in rec.get("pages", []):
+            lav = lavish_lookup(p.get("file")) or {}
+            print("   %s  [%s]" % (p.get("file"), lav.get("status", "unknown to Lavish")))
+    return 0
+
+
+def cmd_forget(args):
+    if args == ["--all"]:
+        for rec in all_records():
+            os.remove(record_path(rec["session_id"]))
+        return 0
+    if len(args) != 1:
+        print("usage: lavish-keeper forget <session-id>|--all", file=sys.stderr)
+        return 2
+    try:
+        os.remove(record_path(args[0]))
+    except OSError:
+        print("not found: %s" % args[0], file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    try:
+        if cmd == "track":
+            return cmd_track()
+        if cmd == "start":
+            return cmd_start()
+        if cmd == "end":
+            return cmd_end()
+        if cmd == "list":
+            return cmd_list()
+        if cmd == "forget":
+            return cmd_forget(argv[2:])
+    except Exception as exc:  # a hook must never break the session
+        if cmd in ("track", "start", "end"):
+            print("lavish-keeper %s: %s" % (cmd, exc), file=sys.stderr)
+            return 0
+        raise
+    print(__doc__)
+    return 0 if cmd in ("", "-h", "--help", "help") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
