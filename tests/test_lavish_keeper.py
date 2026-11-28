@@ -119,7 +119,7 @@ class StartEndTests(Base):
         rc, out = self.start("s1")
         ctx = json.loads(out)["hookSpecificOutput"]
         self.assertEqual(ctx["hookEventName"], "SessionStart")
-        self.assertIn("poll " + PAGE, ctx["additionalContext"])
+        self.assertIn("poll " + LK.shlex.quote(PAGE), ctx["additionalContext"])
         self.assertIn("--takeover", ctx["additionalContext"])
         self.assertIn("run_in_background", ctx["additionalContext"])
         self.assertIsNone(LK.load_record("s1")["ended_at"])
@@ -136,8 +136,8 @@ class StartEndTests(Base):
         write_lavish({"a": lav(PAGE, status="ended"), "b": lav(PAGE2)})
         _, out = self.start("s1")
         ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-        self.assertNotIn(PAGE, ctx)
-        self.assertIn(PAGE2, ctx)
+        self.assertNotIn("poll " + LK.shlex.quote(PAGE), ctx)
+        self.assertIn(LK.shlex.quote(PAGE2), ctx)
         self.assertEqual([p["file"] for p in LK.load_record("s1")["pages"]], [PAGE2])
         write_lavish({"b": lav(PAGE2)})
         os.remove(PAGE2)
@@ -155,7 +155,7 @@ class StartEndTests(Base):
         track("s1", "npx -y lavish-axi page.html")
         self.pids[PAGE] = [5]
         self.assertEqual(self.start("s1", source="compact")[1], "")
-        self.assertIn("poll " + PAGE, self.start("s1", source="resume")[1])
+        self.assertIn("poll " + LK.shlex.quote(PAGE), self.start("s1", source="resume")[1])
 
     def test_page_shared_with_other_live_session_is_not_stolen_or_killed(self):
         track("s1", "npx -y lavish-axi page.html")
@@ -171,7 +171,7 @@ class StartEndTests(Base):
         run(LK.cmd_end, {"session_id": "old", "reason": "clear", "cwd": TMP})
         self.assertEqual(self.killed, [])
         _, out = self.start("new", source="clear")
-        self.assertIn("poll " + PAGE, out)
+        self.assertIn("poll " + LK.shlex.quote(PAGE), out)
         self.assertEqual(LK.load_record("old")["pages"], [])
         self.assertEqual([p["file"] for p in LK.load_record("new")["pages"]], [PAGE])
 
@@ -183,7 +183,7 @@ class StartEndTests(Base):
     def test_found_by_transcript_when_id_differs(self):
         run(LK.cmd_track, {"session_id": "s1", "cwd": TMP, "transcript_path": "/t/x.jsonl", "tool_name": "Bash", "tool_input": {"command": "npx -y lavish-axi page.html"}})
         _, out = run(LK.cmd_start, {"session_id": "s9", "source": "resume", "cwd": TMP, "transcript_path": "/t/x.jsonl"})
-        self.assertIn("poll " + PAGE, out)
+        self.assertIn("poll " + LK.shlex.quote(PAGE), out)
 
     def test_old_records_are_pruned(self):
         track("s1", "npx -y lavish-axi page.html")
