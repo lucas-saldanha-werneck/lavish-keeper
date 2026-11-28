@@ -45,6 +45,10 @@ def run(fn, payload):
     return rc, out.getvalue()
 
 
+def ctx_of(out):
+    return json.loads(out)["hookSpecificOutput"]["additionalContext"]
+
+
 def track(sid, command, cwd=TMP):
     return run(LK.cmd_track, {"session_id": sid, "cwd": cwd, "tool_name": "Bash", "tool_input": {"command": command}})
 
@@ -155,7 +159,7 @@ class StartEndTests(Base):
         track("s1", "npx -y lavish-axi page.html")
         self.pids[PAGE] = [5]
         self.assertEqual(self.start("s1", source="compact")[1], "")
-        self.assertIn("poll " + LK.shlex.quote(PAGE), self.start("s1", source="resume")[1])
+        self.assertIn("poll " + LK.shlex.quote(PAGE), ctx_of(self.start("s1", source="resume")[1]))
 
     def test_page_shared_with_other_live_session_is_not_stolen_or_killed(self):
         track("s1", "npx -y lavish-axi page.html")
@@ -171,7 +175,7 @@ class StartEndTests(Base):
         run(LK.cmd_end, {"session_id": "old", "reason": "clear", "cwd": TMP})
         self.assertEqual(self.killed, [])
         _, out = self.start("new", source="clear")
-        self.assertIn("poll " + LK.shlex.quote(PAGE), out)
+        self.assertIn("poll " + LK.shlex.quote(PAGE), ctx_of(out))
         self.assertEqual(LK.load_record("old")["pages"], [])
         self.assertEqual([p["file"] for p in LK.load_record("new")["pages"]], [PAGE])
 
@@ -183,7 +187,7 @@ class StartEndTests(Base):
     def test_found_by_transcript_when_id_differs(self):
         run(LK.cmd_track, {"session_id": "s1", "cwd": TMP, "transcript_path": "/t/x.jsonl", "tool_name": "Bash", "tool_input": {"command": "npx -y lavish-axi page.html"}})
         _, out = run(LK.cmd_start, {"session_id": "s9", "source": "resume", "cwd": TMP, "transcript_path": "/t/x.jsonl"})
-        self.assertIn("poll " + LK.shlex.quote(PAGE), out)
+        self.assertIn("poll " + LK.shlex.quote(PAGE), ctx_of(out))
 
     def test_old_records_are_pruned(self):
         track("s1", "npx -y lavish-axi page.html")
