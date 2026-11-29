@@ -24,7 +24,6 @@ SUBCOMMANDS = {"poll", "reply", "end", "stop", "export", "share", "design", "pla
 KEEP_DAYS = 30
 LIVE_DAYS = 7
 CLEAR_WINDOW_SECONDS = 900
-SEPARATORS = {"&&", "||", ";", "|", "&", "(", ")", ";;", "|&"}
 
 
 def state_dir():
@@ -102,30 +101,57 @@ def real(path, cwd):
     return os.path.realpath(path)
 
 
+SEPARATOR_RE = re.compile(r"^[;&|()\n]+$")
+REDIRECT_RE = re.compile(r"^[<>&]+$")
+LAUNCHERS = {"npx", "pnpm", "pnpx", "bunx", "yarn", "dlx", "exec", "env", "command", "nohup", "timeout", "gtimeout", "bun", "x"}
+HEREDOC_RE = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n(?:.*?\n)?[ \t]*\2[ \t]*(?=\n|$)", re.S)
+
+
+def lavish_command_index(seg):
+    """Index of lavish-axi when it sits in command position of a segment, else None."""
+    for i, tok in enumerate(seg):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            continue
+        if tok in LAUNCHERS or tok.startswith("-") or re.match(r"^\d+[smhd]?$", tok):
+            continue
+        if re.match(r"^lavish-axi(@[^/\s]+)?$", os.path.basename(tok)):
+            # a bare name or a path to the binary; "owner/lavish-axi" after -R is not a command
+            if "/" not in tok or tok.startswith(("/", "./", "../", "~")) or "node_modules" in tok:
+                return i
+        return None
+    return None
+
+
 def parse_lavish_commands(command):
     """Yield (subcommand, file) for each lavish-axi call in a shell command line. subcommand is 'open' for the plain form."""
+    command = HEREDOC_RE.sub(lambda m: "<< " + m.group(2) + "\n", command)
     try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
+        lex.whitespace = " \t\r"
         lex.whitespace_split = True
         tokens = list(lex)
     except ValueError:
         return []
     segments, cur = [], []
+    skip_target = False
     for tok in tokens:
-        if tok in SEPARATORS:
+        if skip_target:
+            skip_target = False
+            continue
+        if SEPARATOR_RE.match(tok):
             segments.append(cur)
             cur = []
+        elif REDIRECT_RE.match(tok):
+            # redirect operator: drop it, its target and a bare fd digit just before it
+            if cur and re.match(r"^\d$", cur[-1]):
+                cur.pop()
+            skip_target = True
         else:
             cur.append(tok)
     segments.append(cur)
     found = []
     for seg in segments:
-        idx = None
-        for i, tok in enumerate(seg):
-            base = os.path.basename(tok)
-            if re.match(r"^lavish-axi(@[^/\s]+)?$", base):
-                idx = i
-                break
+        idx = lavish_command_index(seg)
         if idx is None:
             continue
         args = seg[idx + 1:]

@@ -80,6 +80,31 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(LK.parse_lavish_commands("echo 'unterminated"), [])
         self.assertEqual(LK.parse_lavish_commands("ls"), [])
 
+    def test_only_command_position(self):
+        f = LK.parse_lavish_commands
+        self.assertEqual(f("gh pr view 521 -R kunchenguid/lavish-axi --json number,state"), [])
+        self.assertEqual(f("gh issue list --repo kunchenguid/lavish-axi"), [])
+        self.assertEqual(f("FOO=1 npx -y lavish-axi a.html"), [("open", "a.html")])
+        self.assertEqual(f("pnpm dlx lavish-axi a.html"), [("open", "a.html")])
+        self.assertEqual(f("timeout 30 npx --yes lavish-axi poll a.html"), [("poll", "a.html")])
+        self.assertEqual(f("/x/bin/lavish-axi a.html"), [("open", "a.html")])
+        self.assertEqual(f("./node_modules/.bin/lavish-axi poll a.html"), [("poll", "a.html")])
+
+    def test_redirects_are_skipped(self):
+        f = LK.parse_lavish_commands
+        self.assertEqual(f("npx -y lavish-axi a.html 2>&1"), [("open", "a.html")])
+        self.assertEqual(f("npx -y lavish-axi 2>&1"), [])
+        self.assertEqual(f("npx -y lavish-axi poll a.html > /tmp/out.log 2>&1"), [("poll", "a.html")])
+        self.assertEqual(f("npx -y lavish-axi poll a.html &> out.log"), [("poll", "a.html")])
+        self.assertEqual(f("cd Pessoal/JBEI/2 >/dev/null 2>&1 && npx -y lavish-axi a.html"), [("open", "a.html")])
+        self.assertEqual(f("echo hi 2>&1"), [])
+
+    def test_heredoc(self):
+        f = LK.parse_lavish_commands
+        self.assertEqual(f("cat > r.html <<'EOF'\n<p>hi</p>\nEOF"), [])
+        self.assertEqual(f("cat > r.html <<EOF\n<p>hi</p>\nEOF\nnpx -y lavish-axi r.html"), [("open", "r.html")])
+        self.assertEqual(f("npx -y lavish-axi reply r.html --agent-reply \"$(cat <<'EOF'\nlavish-axi x\nEOF\n)\""), [("reply", "r.html")])
+
     def test_two_calls(self):
         got = LK.parse_lavish_commands("npx -y lavish-axi a.html; npx -y lavish-axi b.html")
         self.assertEqual(got, [("open", "a.html"), ("open", "b.html")])
