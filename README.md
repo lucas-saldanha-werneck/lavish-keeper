@@ -29,6 +29,8 @@ Works wherever Claude Code fires SessionStart, SessionEnd and PostToolUse hooks:
 /plugin install lavish-keeper@lucas-tools
 ```
 
+Skill only (any agent): `npx skills add lucas-saldanha-werneck/lavish-keeper`
+
 or load it from a clone: `claude --plugin-dir /path/to/lavish-keeper`. Restart the session so the hooks load.
 
 ## Commands
