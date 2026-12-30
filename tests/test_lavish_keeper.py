@@ -279,6 +279,16 @@ class CheckTests(Base):
         self.table = []
         self.assertIn("wait --session s1", self.check())
 
+    def test_same_tick_rewrite_is_seen(self):
+        state = os.path.join(os.environ["LAVISH_AXI_STATE_DIR"], "state.json")
+        now = time.time()
+        for pending in (1, 0, 2):
+            write_lavish({"a": lav(PAGE, pending=pending)})
+            os.utime(state, (now, now))
+            self.assertEqual(LK.pending_notes(LK.lavish_lookup(PAGE)), pending)
+        os.utime(state, (now - 60, now - 60))
+        self.assertIs(LK.lavish_sessions(), LK.lavish_sessions(), "a settled file is parsed once")
+
     def test_silent_cases(self):
         self.assertEqual(self.check(sid="nobody"), "")
         self.assertEqual(self.check(stop_hook_active=True), "")
