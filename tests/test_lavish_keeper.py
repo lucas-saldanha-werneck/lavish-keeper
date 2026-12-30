@@ -256,6 +256,17 @@ class CheckTests(Base):
         self.assertEqual(self.check(), "")
         self.assertEqual(self.check(event="UserPromptSubmit"), "")
 
+    def test_only_real_listeners_count(self):
+        for line in ("npm exec lavish-axi poll /x/page.html --owner c", "node /h/.npm/_npx/1/node_modules/.bin/lavish-axi poll page.html",
+                     "/opt/bin/node /h/lavish-axi/dist/cli.mjs poll page.html", "/usr/local/bin/lavish-axi poll page.html"):
+            self.assertTrue(LK.has_poll([line], PAGE), line)
+        for line in ("claude -p check this: npx -y lavish-axi poll page.html", "/bin/zsh -c npx -y lavish-axi poll page.html",
+                     "node /h/lavish-axi/server.mjs page.html", "npm exec lavish-axi poll other.html"):
+            self.assertFalse(LK.has_poll([line], PAGE), line)
+        self.assertTrue(LK.has_waiter(["/x/Python.app/Contents/MacOS/Python /p q/bin/lavish-keeper wait --session s1"], "s1"))
+        self.assertFalse(LK.has_waiter(["claude -p run python3 /p/bin/lavish-keeper wait --session s1"], "s1"))
+        self.assertFalse(LK.has_waiter(["python3 /p/bin/lavish-keeper wait --session s10"], "s1"))
+
     def test_dead_listener_asks_for_waiter_once(self):
         self.assertEqual(self.check(event="UserPromptSubmit"), "")
         self.assertIn("wait --session s1", json.loads(self.check())["reason"])

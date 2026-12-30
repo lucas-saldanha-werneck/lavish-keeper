@@ -237,14 +237,19 @@ def process_table():
     return res.stdout.splitlines() if res.returncode == 0 else None
 
 
+# Anchored on the program that runs: other processes (a shell, `claude -p` with a prompt) can carry the same words in their arguments.
+POLL_RE = re.compile(r"^(?:npm exec|(?:\S*/)?(?:npm|npx|pnpm|node|bun|bunx|lavish-axi)(?= )).{0,600}?lavish-axi\S* poll |^(?:\S*/)?lavish-axi poll ")
+WAIT_RE = re.compile(r"^(?:\S*/)?python[\d.]*(?:\.exe)? .{0,600}?lavish-keeper wait --session (\S+)", re.I)
+
+
 def has_poll(table, file):
     # The base name is enough: a poll may have been started with a relative path.
     name = os.path.basename(file)
-    return any("lavish-axi" in line and " poll " in line and name in line for line in table or [])
+    return any(name in line and POLL_RE.match(line) for line in table or [])
 
 
 def has_waiter(table, sid):
-    return any("lavish-keeper" in line and " wait " in line and safe_id(sid) in line for line in table or [])
+    return any(m and m.group(1) == safe_id(sid) for m in map(WAIT_RE.match, table or []))
 
 
 def watched_pages(rec):
