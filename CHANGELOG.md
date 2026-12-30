@@ -2,6 +2,9 @@
 
 All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-30
+- Fix: `wait` could keep an old view of the Lavish state when the file was written twice within the same clock tick (seen on Windows).
+
 ## [0.3.0] - 2026-12-30
 - Fix: a page ended with "Send & End" while nobody was listening kept its last notes in the queue forever, because the SessionStart hook skipped ended pages. It now lists them until the notes are collected.
 - New `check` hook (Stop and UserPromptSubmit): when a page of the session has queued notes and no live poll, the agent is told to collect them.

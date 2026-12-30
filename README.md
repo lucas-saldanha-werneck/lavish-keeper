@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/lucas-saldanha-werneck/lavish-keeper/actions/workflows/test.yml/badge.svg)](https://github.com/lucas-saldanha-werneck/lavish-keeper/actions/workflows/test.yml)
 [![License](https://img.shields.io/github/license/lucas-saldanha-werneck/lavish-keeper)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.3.1-blue)](CHANGELOG.md)
 [![plugin score](https://img.shields.io/badge/plugin%20score-98.8%20A-brightgreen)](https://github.com/NVIDIA/SkillEvaluator)
 
 Keeps the review listener of [lavish-axi](https://github.com/kunchenguid/lavish-axi) alive while a Claude Code session is open, and brings it back when the session opens again.

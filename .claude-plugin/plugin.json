@@ -1,6 +1,6 @@
 {
   "name": "lavish-keeper",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Keeps the Lavish review listener (lavish-axi poll) alive: stops it when the Claude Code session closes and tells the agent to restart it when the session opens again. Warns about notes nobody collected.",
   "author": {
     "name": "Lucas Saldanha Werneck",

@@ -198,7 +198,9 @@ def lavish_sessions():
         data = read_json(path)
         if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
             return {}
-        _lavish_cache.update(mark=mark, sessions=data["sessions"])
+        # A file written moments ago can change again within the same clock tick (coarse on Windows): do not trust the mark yet.
+        settled = time.time() - st.st_mtime > 2
+        _lavish_cache.update(mark=mark if settled else None, sessions=data["sessions"])
     return _lavish_cache["sessions"]
 
 
