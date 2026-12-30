@@ -5,6 +5,9 @@ Hooks (read the hook JSON on stdin):
   track   PostToolUse (Bash)  remember which Lavish pages this session opened or polled
   start   SessionStart        tell the agent to restart the poll of every page that is still open
   end     SessionEnd          stop the polls left behind by the session that is closing
+  check   Stop, UserPromptSubmit  tell the agent about queued notes nobody is listening for, and about a listener that died
+Command the agent runs in the background:
+  wait --session <id>         stay silent until a note is queued for one of that session's pages, then exit
 Commands for people:
   list    show the remembered pages per session
   forget  <session-id>|--all  drop remembered pages
@@ -24,6 +27,8 @@ SUBCOMMANDS = {"poll", "reply", "end", "stop", "export", "share", "design", "pla
 KEEP_DAYS = 30
 LIVE_DAYS = 7
 CLEAR_WINDOW_SECONDS = 900
+REMIND_SECONDS = 1800
+WAIT_STEP_SECONDS = 5
 
 
 def state_dir():
@@ -178,11 +183,23 @@ def parse_lavish_commands(command):
     return found
 
 
+_lavish_cache = {"mark": None, "sessions": {}}
+
+
 def lavish_sessions():
-    data = read_json(lavish_state_file())
-    if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
-        return data["sessions"]
-    return {}
+    """Sessions from the Lavish state, parsed again only when the file changed (`wait` looks every few seconds)."""
+    path = lavish_state_file()
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    mark = (path, st.st_mtime_ns, st.st_size, st.st_ino)
+    if mark != _lavish_cache["mark"]:
+        data = read_json(path)
+        if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
+            return {}
+        _lavish_cache.update(mark=mark, sessions=data["sessions"])
+    return _lavish_cache["sessions"]
 
 
 def lavish_lookup(file):
@@ -203,6 +220,50 @@ def poll_pids(file):
         return []
     me = {os.getpid(), os.getppid()}
     return [int(p) for p in res.stdout.split() if p.isdigit() and int(p) not in me]
+
+
+def pending_notes(lav):
+    return max(int(lav.get("pending_prompts") or 0), len(lav.get("prompts") or []))
+
+
+def process_table():
+    """Command lines of the running processes, or None when they cannot be read (Windows, ps failure). Never printed."""
+    if os.name != "posix":
+        return None
+    try:
+        res = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, errors="replace", timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return res.stdout.splitlines() if res.returncode == 0 else None
+
+
+# Anchored on the program that runs: other processes (a shell, `claude -p` with a prompt) can carry the same words in their arguments.
+POLL_RE = re.compile(r"^(?:npm exec|(?:\S*/)?(?:npm|npx|pnpm|node|bun|bunx|lavish-axi)(?= )).{0,600}?lavish-axi\S* poll |^(?:\S*/)?lavish-axi poll ")
+WAIT_RE = re.compile(r"^(?:\S*/)?python[\d.]*(?:\.exe)? .{0,600}?lavish-keeper wait --session (\S+)", re.I)
+
+
+def has_poll(table, file):
+    # The base name is enough: a poll may have been started with a relative path.
+    name = os.path.basename(file)
+    return any(name in line and POLL_RE.match(line) for line in table or [])
+
+
+def has_waiter(table, sid):
+    return any(m and m.group(1) == safe_id(sid) for m in map(WAIT_RE.match, table or []))
+
+
+def watched_pages(rec):
+    """(file, lavish session, queued notes) for the pages of a record that can still bring notes."""
+    out = []
+    for page in rec.get("pages", []):
+        file = page.get("file")
+        lav = lavish_lookup(file) if file else None
+        if lav is None:
+            continue
+        pending = pending_notes(lav)
+        if pending or (lav.get("status") != "ended" and os.path.exists(file)):
+            out.append((file, lav, pending))
+    return out
 
 
 def claimed_by_other_live(file, sid):
@@ -300,11 +361,13 @@ def build_context(sid, items):
         "lavish-keeper: this session had Lavish review pages open, and the listener (`lavish-axi poll`) stops whenever a session closes.",
         "Restart it now, one command per page, each run as a tracked background command (Bash with run_in_background: true) so a note wakes you:",
     ]
-    for file, pending in items:
+    for file, pending, ended in items:
         lines.append("  npx -y lavish-axi poll %s --owner %s --takeover" % (shlex.quote(file), owner))
         if pending:
             lines.append("    (%d note(s) already queued for this page: the poll returns them at once; read the whole output and save the notes to a file before changing anything)" % pending)
-    lines.append("Do not tell the user a page is being watched until its background poll is running. Skip a page whose file no longer exists. Pages the user ended are not listed.")
+        if ended:
+            lines.append("    (the user ended this page: this only collects the last notes; do not reopen it)")
+    lines.append("Do not tell the user a page is being watched until its background poll is running. Skip a page whose file no longer exists. Pages the user ended are listed only while they still have queued notes.")
     return "\n".join(lines)
 
 
@@ -327,14 +390,18 @@ def cmd_start():
     for page in rec.get("pages", []):
         file = page.get("file")
         lav = lavish_lookup(file) if file else None
-        if not file or lav is None or lav.get("status") == "ended" or not os.path.exists(file):
+        if not file or lav is None:
+            continue
+        pending = pending_notes(lav)
+        ended = lav.get("status") == "ended"
+        # A page ended with "Send & End" while nobody was listening still holds its last notes.
+        if not pending and (ended or not os.path.exists(file)):
             continue
         keep.append(page)
         alive = poll_pids(file)
         if alive and (source == "compact" or claimed_by_other_live(file, sid)):
             continue
-        pending = max(int(lav.get("pending_prompts") or 0), len(lav.get("prompts") or []))
-        items.append((file, pending))
+        items.append((file, pending, ended))
     rec["pages"] = keep
     rec["ended_at"], rec["end_reason"] = None, None
     if keep:
@@ -371,6 +438,94 @@ def cmd_end():
     return 0
 
 
+def notes_message(sid, items):
+    owner = "claude-" + safe_id(sid)[:8]
+    lines = ["lavish-keeper: the user sent Lavish notes that no listener has delivered. Collect them now, one command per page:"]
+    for file, pending, ended in items:
+        lines.append("  npx -y lavish-axi poll %s --owner %s --takeover" % (shlex.quote(file), owner))
+        lines.append("    (%d note(s) queued%s)" % (pending, "; the user ended this page, so do not reopen it" if ended else ""))
+    lines.append("Read the whole output, save the notes to a file, tell the user how many you read, and act on each one. Do not say there are no notes before this.")
+    return "\n".join(lines)
+
+
+def waiter_message(sid, files):
+    script = os.path.abspath(__file__)
+    lines = ["lavish-keeper: nobody is listening to these open Lavish pages (the poll stopped, for example after browser_disconnected):"]
+    lines += ["  " + f for f in files]
+    lines.append("Run this once as a tracked background command (Bash with run_in_background: true). It opens no window and wakes you when a note arrives:")
+    lines.append("  python3 %s wait --session %s" % (shlex.quote(script), safe_id(sid)))
+    lines.append("Then finish your turn as you were; do not repeat your last answer.")
+    return "\n".join(lines)
+
+
+def cmd_check():
+    data = read_hook()
+    event = data.get("hook_event_name") or ""
+    if data.get("stop_hook_active"):
+        return 0
+    rec = find_record(data)
+    if rec is None or not rec.get("pages"):
+        return 0
+    pages = watched_pages(rec)
+    if not pages:
+        return 0
+    sid, now = data["session_id"], time.time()
+    table = process_table()
+    asked = rec.get("asked") if isinstance(rec.get("asked"), dict) else {}
+    message = None
+    queued = [(f, n, lav.get("status") == "ended") for f, lav, n in pages if n and not has_poll(table, f)]
+    if queued:
+        # On Stop the same queue is announced once per REMIND_SECONDS, so an agent that cannot run the poll is not held in a loop.
+        mark = json.dumps(sorted([f, n] for f, n, _ in queued))
+        if event == "UserPromptSubmit" or asked.get("notes") != mark or now - asked.get("notes_at", 0) > REMIND_SECONDS:
+            asked["notes"], asked["notes_at"] = mark, now
+            message = notes_message(sid, queued)
+    elif event == "Stop" and table is not None and os.environ.get("CLAUDE_CODE_ENTRYPOINT") != "sdk-cli":
+        # sdk-cli is `claude -p`: a background command there would only hold the run open.
+        deaf = [f for f, lav, _ in pages if lav.get("status") != "ended" and not has_poll(table, f)]
+        if deaf and not has_waiter(table, sid) and now - asked.get("waiter_at", 0) > REMIND_SECONDS:
+            asked["waiter_at"] = now
+            message = waiter_message(sid, deaf)
+    if message is None:
+        return 0
+    rec["asked"] = asked
+    save_record(rec)
+    if event == "Stop":
+        json.dump({"decision": "block", "reason": message}, sys.stdout)
+    else:
+        json.dump({"hookSpecificOutput": {"hookEventName": event or "UserPromptSubmit", "additionalContext": message}}, sys.stdout)
+    return 0
+
+
+def cmd_wait(args):
+    if len(args) != 2 or args[0] != "--session":
+        print("usage: lavish-keeper wait --session <session-id>", file=sys.stderr)
+        return 2
+    sid, seen = args[1], None
+    while True:
+        rec = load_record(sid)
+        if rec is None or rec.get("ended_at"):
+            print("lavish-keeper: the session ended; nothing to wait for.")
+            return 0
+        pages = watched_pages(rec)
+        if not pages:
+            print("lavish-keeper: no open page left to watch.")
+            return 0
+        queued = [(f, n, lav.get("status") == "ended") for f, lav, n in pages if n]
+        # Two looks in a row: a live poll takes the note within the first one.
+        if queued and queued == seen:
+            queued = [q for q in queued if not has_poll(process_table(), q[0])]
+            if queued:
+                # This listener is leaving: let the next Stop ask for a new one without waiting REMIND_SECONDS.
+                if isinstance(rec.get("asked"), dict):
+                    rec["asked"]["waiter_at"] = 0
+                    save_record(rec)
+                print(notes_message(sid, queued))
+                return 0
+        seen = queued
+        time.sleep(WAIT_STEP_SECONDS)
+
+
 def cmd_list():
     recs = all_records()
     if not recs:
@@ -381,7 +536,8 @@ def cmd_list():
         print("%s  %s  %s" % (rec["session_id"], state, rec.get("cwd", "")))
         for p in rec.get("pages", []):
             lav = lavish_lookup(p.get("file")) or {}
-            print("   %s  [%s]" % (p.get("file"), lav.get("status", "unknown to Lavish")))
+            queued = pending_notes(lav)
+            print("   %s  [%s]%s" % (p.get("file"), lav.get("status", "unknown to Lavish"), "  %d note(s) queued" % queued if queued else ""))
     return 0
 
 
@@ -410,12 +566,16 @@ def main(argv):
             return cmd_start()
         if cmd == "end":
             return cmd_end()
+        if cmd == "check":
+            return cmd_check()
+        if cmd == "wait":
+            return cmd_wait(argv[2:])
         if cmd == "list":
             return cmd_list()
         if cmd == "forget":
             return cmd_forget(argv[2:])
     except Exception as exc:  # a hook must never break the session
-        if cmd in ("track", "start", "end"):
+        if cmd in ("track", "start", "end", "check"):
             print("lavish-keeper %s: %s" % (cmd, exc), file=sys.stderr)
             return 0
         raise

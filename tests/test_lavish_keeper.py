@@ -60,8 +60,12 @@ class Base(unittest.TestCase):
         write_lavish({"a": lav(PAGE), "b": lav(PAGE2)})
         self.pids = {}
         self.killed = []
+        self.table = []
         self._p1 = mock.patch.object(LK, "poll_pids", lambda f: list(self.pids.get(f, [])))
         self._p2 = mock.patch.object(LK.os, "kill", lambda pid, sig: self.killed.append((pid, sig)))
+        self._p3 = mock.patch.object(LK, "process_table", lambda: self.table)
+        self._p3.start()
+        self.addCleanup(self._p3.stop)
         self._p1.start()
         self._p2.start()
         self.addCleanup(self._p1.stop)
@@ -222,6 +226,110 @@ class StartEndTests(Base):
         LK.write_json(LK.record_path("s1"), rec)
         track("s2", "npx -y lavish-axi other.html")
         self.assertIsNone(LK.load_record("s1"))
+
+
+class CheckTests(Base):
+    def check(self, sid="s1", event="Stop", **extra):
+        return run(LK.cmd_check, dict({"session_id": sid, "cwd": TMP, "hook_event_name": event}, **extra))[1]
+
+    def setUp(self):
+        super().setUp()
+        self._env = mock.patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": "cli"})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        track("s1", "npx -y lavish-axi page.html")
+
+    def test_queued_notes_without_listener(self):
+        write_lavish({"a": lav(PAGE, status="ended", pending=2)})
+        out = json.loads(self.check())
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("2 note(s) queued", out["reason"])
+        self.assertIn("do not reopen", out["reason"])
+        self.assertEqual(self.check(), "", "same queue is not announced twice in a row on Stop")
+        self.assertIn("2 note(s) queued", ctx_of(self.check(event="UserPromptSubmit")))
+        write_lavish({"a": lav(PAGE, status="ended", pending=3)})
+        self.assertIn("3 note(s) queued", self.check())
+
+    def test_live_poll_keeps_it_silent(self):
+        write_lavish({"a": lav(PAGE, pending=1)})
+        self.table = ["node /x/lavish-axi poll page.html --owner c"]
+        self.assertEqual(self.check(), "")
+        self.assertEqual(self.check(event="UserPromptSubmit"), "")
+
+    def test_only_real_listeners_count(self):
+        for line in ("npm exec lavish-axi poll /x/page.html --owner c", "node /h/.npm/_npx/1/node_modules/.bin/lavish-axi poll page.html",
+                     "/opt/bin/node /h/lavish-axi/dist/cli.mjs poll page.html", "/usr/local/bin/lavish-axi poll page.html"):
+            self.assertTrue(LK.has_poll([line], PAGE), line)
+        for line in ("claude -p check this: npx -y lavish-axi poll page.html", "/bin/zsh -c npx -y lavish-axi poll page.html",
+                     "node /h/lavish-axi/server.mjs page.html", "npm exec lavish-axi poll other.html"):
+            self.assertFalse(LK.has_poll([line], PAGE), line)
+        self.assertTrue(LK.has_waiter(["/x/Python.app/Contents/MacOS/Python /p q/bin/lavish-keeper wait --session s1"], "s1"))
+        self.assertFalse(LK.has_waiter(["claude -p run python3 /p/bin/lavish-keeper wait --session s1"], "s1"))
+        self.assertFalse(LK.has_waiter(["python3 /p/bin/lavish-keeper wait --session s10"], "s1"))
+
+    def test_dead_listener_asks_for_waiter_once(self):
+        self.assertEqual(self.check(event="UserPromptSubmit"), "")
+        self.assertIn("wait --session s1", json.loads(self.check())["reason"])
+        self.assertEqual(self.check(), "")
+        rec = LK.load_record("s1")
+        rec["asked"]["waiter_at"] -= LK.REMIND_SECONDS + 1
+        LK.save_record(rec)
+        self.table = ["python3 /p/bin/lavish-keeper wait --session s1"]
+        self.assertEqual(self.check(), "")
+        self.table = []
+        self.assertIn("wait --session s1", self.check())
+
+    def test_silent_cases(self):
+        self.assertEqual(self.check(sid="nobody"), "")
+        self.assertEqual(self.check(stop_hook_active=True), "")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}):
+            self.assertEqual(self.check(), "")
+        self.table = None
+        self.assertEqual(self.check(), "", "unknown process table: no guess about the listener")
+        self.table = []
+        write_lavish({"a": lav(PAGE, status="ended")})
+        self.assertEqual(self.check(), "")
+
+    def test_start_lists_an_ended_page_with_notes(self):
+        write_lavish({"a": lav(PAGE, status="ended", pending=2)})
+        ctx = ctx_of(run(LK.cmd_start, {"session_id": "s1", "source": "resume", "cwd": TMP})[1])
+        self.assertIn("2 note(s) already queued", ctx)
+        self.assertIn("do not reopen", ctx)
+
+    def wait(self, steps):
+        """Run cmd_wait with a fake clock: each sleep applies the next step."""
+        steps = list(steps)
+        out = io.StringIO()
+        with mock.patch.object(LK.time, "sleep", lambda _: steps.pop(0)()), redirect_stdout(out):
+            rc = LK.cmd_wait(["--session", "s1"])
+        return rc, out.getvalue(), len(steps)
+
+    def test_wait_wakes_on_a_note(self):
+        note = lambda: write_lavish({"a": lav(PAGE, status="ended", pending=1)})
+        rc, out, left = self.wait([lambda: None, note, lambda: None])
+        self.assertEqual((rc, left), (0, 0))
+        self.assertIn("1 note(s) queued", out)
+
+    def test_new_waiter_is_asked_for_after_a_note(self):
+        self.assertIn("wait --session s1", self.check())
+        self.wait([lambda: write_lavish({"a": lav(PAGE, pending=1)}), lambda: None])
+        write_lavish({"a": lav(PAGE)})
+        self.assertIn("wait --session s1", self.check())
+
+    def test_wait_leaves_the_note_to_a_live_poll(self):
+        def note():
+            self.table = ["lavish-axi poll page.html"]
+            write_lavish({"a": lav(PAGE, pending=1)})
+        gone = lambda: write_lavish({"a": lav(PAGE, status="ended")})
+        rc, out, left = self.wait([note, lambda: None, gone])
+        self.assertEqual((rc, left), (0, 0))
+        self.assertIn("no open page left", out)
+
+    def test_wait_stops_with_the_session(self):
+        rc, out, _ = self.wait([lambda: run(LK.cmd_end, {"session_id": "s1", "reason": "clear"})])
+        self.assertEqual(rc, 0)
+        self.assertIn("session ended", out)
+        self.assertEqual(LK.cmd_wait([]), 2)
 
 
 class CliTests(Base):
